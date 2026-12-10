@@ -1142,9 +1142,12 @@ class ParserEngine(Parser):
             slot.extend_open_value = self._arg_value_extender(slot.args)
             slot.open_value_streams = False
 
+    def _convert_slot_args(self, slot: ToolCallSlot, partial: bool) -> str:
+        assert self._arg_converter is not None
+        return self._arg_converter(slot.args, partial)
+
     def _compute_arg_delta(self, idx: int, raw_delta: str) -> str | None:
-        converter = self._arg_converter
-        if converter is None:
+        if self._arg_converter is None:
             return raw_delta
 
         if not self._stream_arg_deltas:
@@ -1164,7 +1167,7 @@ class ParserEngine(Parser):
             return None
 
         try:
-            current_json = converter(slot.args, True)
+            current_json = self._convert_slot_args(slot, True)
         except (json.JSONDecodeError, ValueError, TypeError):
             logger.debug("arg converter failed (streaming): %s", slot.args[:80])
             return None
@@ -1198,13 +1201,12 @@ class ParserEngine(Parser):
         return safe_json[len(prev) :] or None
 
     def _flush_arg_converter(self, idx: int) -> str | None:
-        converter = self._arg_converter
-        if converter is None:
+        if self._arg_converter is None:
             return None
 
         slot = self._tool_slots[idx]
         try:
-            final_json = converter(slot.args, False)
+            final_json = self._convert_slot_args(slot, False)
         except (json.JSONDecodeError, ValueError, TypeError):
             logger.debug("arg converter failed (flush): %s", slot.args[:80])
             return None
@@ -1248,10 +1250,9 @@ class ParserEngine(Parser):
             if not name and raw_body.strip():
                 name, args_json = self._extract_name_and_args(raw_body)
             elif raw_body.strip():
-                converter = self._arg_converter
-                if converter is not None:
+                if self._arg_converter is not None:
                     try:
-                        args_json = converter(raw_body, False)
+                        args_json = self._convert_slot_args(slot, False)
                     except (json.JSONDecodeError, ValueError, TypeError):
                         logger.debug(
                             "arg converter failed (extract): %s", raw_body[:80]

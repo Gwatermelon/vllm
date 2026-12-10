@@ -27,7 +27,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from vllm.parser.engine.events import EventType
-from vllm.parser.engine.parser_engine import ParserEngine
+from vllm.parser.engine.parser_engine import ParserEngine, ToolCallSlot
 from vllm.parser.engine.parser_engine_config import (
     ParserEngineConfig,
     ParserState,
@@ -276,7 +276,6 @@ class MinimaxM3Parser(ParserEngine):
     ) -> None:
         kwargs.setdefault("parser_engine_config", minimax_m3_config())
         super().__init__(tokenizer, tools, **kwargs)
-        self._arg_converter = self._convert_args
 
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
@@ -285,9 +284,6 @@ class MinimaxM3Parser(ParserEngine):
         # special tokens skipped.
         return request
 
-    def _convert_args(self, raw_args: str, partial: bool) -> str:
-        func_name = next(
-            (slot.name for slot in self._tool_slots if slot.args == raw_args), ""
-        )
-        properties = find_tool_properties(self._tools, func_name.strip())
-        return _minimax_m3_arg_converter(raw_args, partial, properties)
+    def _convert_slot_args(self, slot: ToolCallSlot, partial: bool) -> str:
+        properties = find_tool_properties(self._tools, slot.name.strip())
+        return _minimax_m3_arg_converter(slot.args, partial, properties)

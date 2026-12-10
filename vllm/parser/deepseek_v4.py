@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 import regex as re
 
 from vllm.parser.engine.events import EventType
-from vllm.parser.engine.parser_engine import ParserEngine
+from vllm.parser.engine.parser_engine import ParserEngine, ToolCallSlot
 from vllm.parser.engine.parser_engine_config import (
     ArgValueExtender,
     ParserEngineConfig,
@@ -195,6 +195,8 @@ def _unwrap_wrapper_args(
     args_json: str,
     tools: list[Tool] | None,
     func_name: str | None,
+    *,
+    partial: bool = False,
 ) -> str:
     if not tools or not func_name:
         return args_json
@@ -211,6 +213,10 @@ def _unwrap_wrapper_args(
     for wrapper in ("arguments", "input"):
         if set(args.keys()) != {wrapper} or wrapper in allowed:
             continue
+        if partial:
+            # Hold back until the invoke closes (or another parameter arrives)
+            # so streaming never emits a wrapper key that will be unwrapped.
+            return ""
         inner = args[wrapper]
         if isinstance(inner, str):
             try:
@@ -345,13 +351,11 @@ class DeepSeekV4Parser(ParserEngine):
             parser_engine_config=self.parser_config(thinking=thinking),
             **kwargs,
         )
-        self._arg_converter = self._convert_args
 
-    def _convert_args(self, raw_args: str, partial: bool) -> str:
-        converter = self.parser_engine_config.arg_converter
-        assert converter is not None
-        result = converter(raw_args, partial)
+    def _convert_slot_args(self, slot: ToolCallSlot, partial: bool) -> str:
+        result = super()._convert_slot_args(slot, partial)
         if not self._tools:
             return result
-        func_name = next((s.name for s in self._tool_slots if s.args == raw_args), None)
-        return _unwrap_wrapper_args(result, self._tools, func_name)
+        return _unwrap_wrapper_args(
+            result, self._tools, slot.name.strip(), partial=partial
+        )

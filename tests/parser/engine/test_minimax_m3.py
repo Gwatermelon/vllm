@@ -253,3 +253,68 @@ class TestStreaming:
 def test_adjust_request_keeps_special_tokens_skipped(parser, mock_request):
     mock_request.skip_special_tokens = True
     assert parser.adjust_request(mock_request).skip_special_tokens is True
+
+
+def test_parallel_identical_raw_args_uses_each_slots_schema(mock_request):
+    tools = [
+        ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="tool_obj",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "items": {
+                            "type": "object",
+                            "properties": {"item": {"type": "string"}},
+                        }
+                    },
+                },
+            )
+        ),
+        ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="tool_arr",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "items": {"type": "array", "items": {"type": "string"}}
+                    },
+                },
+            )
+        ),
+    ]
+    mock_request.tools = tools
+    body = element("items", element("item", "a"))
+    text = tool_block(("tool_obj", body), ("tool_arr", body))
+
+    parser = MinimaxM3Parser(make_mock_tokenizer({}), tools=tools)
+    result = parser.extract_tool_calls(text, mock_request)
+    assert [
+        (tc.function.name, json.loads(tc.function.arguments))
+        for tc in result.tool_calls
+    ] == [
+        ("tool_obj", {"items": {"item": "a"}}),
+        ("tool_arr", {"items": ["a"]}),
+    ]
+
+    stream_parser = MinimaxM3Parser(make_mock_tokenizer({}), tools=tools)
+    stream_results = simulate_tool_streaming(stream_parser, mock_request, list(text))
+    args_by_idx: dict[int, list[str]] = {}
+    names_by_idx: dict[int, str] = {}
+    for delta, _ in stream_results:
+        if delta is None:
+            continue
+        for tc in delta.tool_calls or []:
+            if tc.function is None:
+                continue
+            if tc.function.name:
+                names_by_idx[tc.index] = tc.function.name
+            if tc.function.arguments:
+                args_by_idx.setdefault(tc.index, []).append(tc.function.arguments)
+    assert [
+        (names_by_idx[i], json.loads("".join(args_by_idx[i])))
+        for i in sorted(names_by_idx)
+    ] == [
+        ("tool_obj", {"items": {"item": "a"}}),
+        ("tool_arr", {"items": ["a"]}),
+    ]

@@ -273,6 +273,52 @@ class TestStreaming:
         assert '"arguments"' not in streamed_args
         assert final_args.startswith(streamed_args)
 
+    @pytest.mark.parametrize("wrapper_key", ["arguments", "input"])
+    def test_streaming_string_wrapper_char_by_char(
+        self, mock_tokenizer, mock_request, wrapper_key
+    ):
+        tool = _make_tool("get_weather", {"location": {"type": "string"}})
+        mock_request.tools = [tool]
+        parser = DeepSeekV32Parser(mock_tokenizer, tools=[tool])
+
+        payload = _param(wrapper_key, "true", '{"location": "Paris"}')
+        text = f"{DSML_FUNC_START}\n{_invoke('get_weather', payload)}\n{DSML_FUNC_END}"
+        results = simulate_tool_streaming(parser, mock_request, list(text))
+        streamed_args = collect_tool_arguments(results)
+        non_stream_args = (
+            parser.extract_tool_calls(text, mock_request)
+            .tool_calls[0]
+            .function.arguments
+        )
+
+        assert json.loads(streamed_args) == {"location": "Paris"}
+        assert json.loads(non_stream_args) == {"location": "Paris"}
+
+    def test_parallel_identical_raw_args_uses_each_slots_schema(
+        self, mock_tokenizer, mock_request
+    ):
+        raw_tool = _make_tool("log_raw", {"arguments": {"type": "string"}})
+        weather_tool = _make_tool("get_weather", {"location": {"type": "string"}})
+        tools = [raw_tool, weather_tool]
+        mock_request.tools = tools
+        parser = DeepSeekV32Parser(mock_tokenizer, tools=tools)
+
+        payload = _param("arguments", "true", '{"location": "Paris"}')
+        text = (
+            f"{DSML_FUNC_START}\n"
+            f"{_invoke('log_raw', payload)}\n"
+            f"{_invoke('get_weather', payload)}\n"
+            f"{DSML_FUNC_END}"
+        )
+        result = parser.extract_tool_calls(text, mock_request)
+        assert [
+            (tc.function.name, json.loads(tc.function.arguments))
+            for tc in result.tool_calls
+        ] == [
+            ("log_raw", {"arguments": '{"location": "Paris"}'}),
+            ("get_weather", {"location": "Paris"}),
+        ]
+
     def test_missing_invoke_end(self, mock_tokenizer, mock_request):
         text = (
             f"{DSML_FUNC_START}\n"
