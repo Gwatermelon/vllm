@@ -294,3 +294,48 @@ def test_fa4_hd256_varlen_with_paged_kv(
         soft_cap=soft_cap,
     )
     torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.inference_mode()
+def test_nemotron_shared_state_attention(dtype: torch.dtype) -> None:
+    """Compare with the original packed gather on a mixed request batch."""
+    from vllm.model_executor.models.nemotron_decision import (
+        SharedStateAttention,
+        packed_attention,
+    )
+
+    device = torch.device("cuda")
+    layouts = [None, [2048] + [3, 7, 5, 17] * 4, [2048] + [2] * 16]
+    starts = [0, 7, 2183, 4263]
+    set_random_seed(627)
+    q, k, v = torch.randn(starts[-1], 24, 128, device=device, dtype=dtype).split(
+        [16, 4, 4], dim=1
+    )
+    ref = packed_attention(starts, layouts, device)
+    assert isinstance(ref, list)
+    expected = torch.empty_like(q)
+    for call in ref:
+        flash_attn_varlen_func(
+            q=q[call.rows],
+            k=k.index_select(0, call.kv_rows),
+            v=v.index_select(0, call.kv_rows),
+            out=expected[call.rows],
+            cu_seqlens_q=call.cu_seqlens_q,
+            cu_seqlens_k=call.cu_seqlens_k,
+            max_seqlen_q=call.max_seqlen_q,
+            max_seqlen_k=call.max_seqlen_k,
+            causal=False,
+            fa_version=2,
+        )
+    plan = packed_attention(starts, layouts, device, share_state=True)
+    assert isinstance(plan, SharedStateAttention)
+    out = plan.run(q, k, v, torch.empty_like(q), 128**-0.5, 0.0, 2)
+    torch.testing.assert_close(out, expected, atol=0.002, rtol=0.01)
+
+    # Perturbing the first question must leave all other outputs unchanged.
+    first = starts[1] + 2048
+    v[first].add_(10)
+    changed = plan.run(q, k, v, torch.empty_like(q), 128**-0.5, 0.0, 2)
+    assert torch.equal(changed[:first], out[:first])
+    assert torch.equal(changed[first + 3 :], out[first + 3 :])

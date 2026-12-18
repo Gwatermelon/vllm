@@ -675,6 +675,43 @@ def test_packed_read_sequences_follow_the_segment_mask():
     assert sequence_groups(k_lens, 1) == [(i, i + 1) for i in range(6)]
 
 
+def test_shared_state_attention_segments():
+    from vllm.model_executor.models.nemotron_decision import (
+        SharedStateAttention,
+        packed_attention,
+    )
+
+    device = torch.device("cpu")
+    first = [2048] + [3, 7, 5, 17] * 4
+    second = [1024] + [2] * 16
+    start = 7
+    middle = start + sum(first)
+    end = middle + sum(second)
+    plan = packed_attention(
+        [0, start, middle, end], [None, first, second], device, share_state=True
+    )
+    assert isinstance(plan, SharedStateAttention)
+    assert plan.cu_seqlens.diff().tolist() == [start, *first, *second]
+    assert [(s, q) for s, q, _, _ in plan.spans] == [
+        (slice(start, start + 2048), slice(start + 2048, middle)),
+        (slice(middle, middle + 1024), slice(middle + 1024, end)),
+    ]
+    for state, questions, cu_q, cu_k in plan.spans:
+        assert cu_q.tolist() == [0, questions.stop - questions.start]
+        assert cu_k.tolist() == [0, state.stop - state.start]
+
+    # One ineligible read keeps the entire step on the bounded gather.
+    for other in ([8192, 2, 3], [512] + [16] * 32, [2048] + [128] * 16):
+        calls = packed_attention(
+            [0, sum(first), sum(first) + sum(other)],
+            [first, other],
+            device,
+            max_key_rows=8192,
+            share_state=True,
+        )
+        assert isinstance(calls, list) and len(calls) > 1
+
+
 @pytest.mark.parametrize(
     "lengths,valid",
     [

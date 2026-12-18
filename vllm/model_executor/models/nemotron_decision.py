@@ -11,8 +11,9 @@ from typing import Any
 import numpy as np
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.models.llama import (
     LlamaDecoderLayer,
     LlamaForCausalLM,
@@ -36,6 +37,7 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionImpl,
     FlashAttentionMetadata,
 )
+from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_states.encoder_only import EncoderOnlyModelState
@@ -58,14 +60,105 @@ class PackedAttention:
     max_seqlen_k: int
 
 
+@dataclass(slots=True)
+class SharedStateAttention:
+    """One self-attention per segment and one state read per packed request."""
+
+    cu_seqlens: torch.Tensor
+    max_seqlen: int
+    # State rows, question rows, and their local cumulative lengths.
+    spans: list[tuple[slice, slice, torch.Tensor, torch.Tensor]]
+
+    def run(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        scale: float,
+        softcap: float,
+        fa_version: int,
+    ) -> torch.Tensor:
+        # Each token first attends only to its own contiguous segment.
+        _, local_lse = flash_attn.flash_attn_varlen_func(
+            q=query,
+            k=key,
+            v=value,
+            out=output,
+            cu_seqlens_q=self.cu_seqlens,
+            cu_seqlens_k=self.cu_seqlens,
+            max_seqlen_q=self.max_seqlen,
+            max_seqlen_k=self.max_seqlen,
+            softmax_scale=scale,
+            softcap=softcap,
+            causal=False,
+            fa_version=fa_version,
+            return_softmax_lse=True,
+        )
+        for state, questions, cu_q, cu_k in self.spans:
+            # All questions read the same K/V view. Merge only the question rows.
+            shared, shared_lse = flash_attn.flash_attn_varlen_func(
+                q=query[questions],
+                k=key[state],
+                v=value[state],
+                cu_seqlens_q=cu_q,
+                cu_seqlens_k=cu_k,
+                max_seqlen_q=questions.stop - questions.start,
+                max_seqlen_k=state.stop - state.start,
+                softmax_scale=scale,
+                softcap=softcap,
+                causal=False,
+                fa_version=fa_version,
+                return_softmax_lse=True,
+            )
+            merge_attn_states(
+                output[questions],
+                output[questions],
+                local_lse[:, questions].contiguous(),
+                shared,
+                shared_lse,
+            )
+        return output
+
+
 def packed_attention(
     query_start_loc: list[int],
     layouts: list[list[int] | None],
     device: torch.device,
     max_key_rows: int = MAX_KEY_ROWS,
-) -> list[PackedAttention]:
-    """The attention calls of a step: all its sequences, in as many calls as
-    `max_key_rows` asks for."""
+    *,
+    share_state: bool = False,
+) -> list[PackedAttention] | SharedStateAttention:
+    """Plan shared reads or bound each gather by `max_key_rows`."""
+    # The extra attention and merge launches pay off for many short questions
+    # on a long state. Keep a mixed step on the gather path if any read is small.
+    reads = [layout for layout in layouts if layout is not None]
+    if (
+        share_state
+        and reads
+        and all(
+            len(layout) - 1 >= 16 and layout[0] >= 1024 and max(layout[1:]) <= 32
+            for layout in reads
+        )
+    ):
+        lens = []
+        spans = []
+        for start, end, layout in zip(query_start_loc, query_start_loc[1:], layouts):
+            if layout is None:
+                lens.append(end - start)
+                continue
+            lens.extend(layout)
+            split = start + layout[0]
+            spans.append(
+                (
+                    slice(start, split),
+                    slice(split, end),
+                    _cu_seqlens([end - split], device),
+                    _cu_seqlens([layout[0]], device),
+                )
+            )
+        return SharedStateAttention(_cu_seqlens(lens, device), max(lens), spans)
+
     q_lens, k_lens, kv_rows = packed_sequences(query_start_loc, layouts)
     q_ends = np.cumsum([0, *q_lens])
     k_ends = np.cumsum([0, *k_lens])
@@ -98,12 +191,22 @@ class NemotronPackedReadImpl(FlashAttentionImpl):
         attn_metadata: FlashAttentionMetadata,
         layer: torch.nn.Module,
     ) -> torch.Tensor:
-        packed: list[PackedAttention] | None = getattr(attn_metadata, "packed", None)
+        packed = getattr(attn_metadata, "packed", None)
         if packed is None:
             return super()._forward_encoder_attention(
                 query, key, value, output, attn_metadata, layer
             )
         assert self.vllm_flash_attn_version is not None
+        if isinstance(packed, SharedStateAttention):
+            return packed.run(
+                query,
+                key,
+                value,
+                output,
+                self.scale,
+                self.logits_soft_cap,
+                self.vllm_flash_attn_version,
+            )
         # The call of the base class, with each sequence's own keys.
         for call in packed:
             descale_shape = (call.cu_seqlens_q.shape[0] - 1, self.num_kv_heads)
@@ -147,6 +250,19 @@ class NemotronPackedReadModelState(EncoderOnlyModelState):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        layers = get_layers_from_vllm_config(self.vllm_config, Attention)
+        self.share_state = (
+            self.device.type == "cuda"
+            and bool(layers)
+            and all(
+                isinstance(layer.impl, NemotronPackedReadImpl)
+                and layer.impl.vllm_flash_attn_version == 2
+                and layer.impl.sinks is None
+                and layer.impl.alibi_slopes is None
+                and not layer.impl.batch_invariant_enabled
+                for layer in layers.values()
+            )
+        )
         # req_id -> segment lengths and the position of every prompt token
         self.layouts: dict[str, tuple[list[int], torch.Tensor]] = {}
 
@@ -216,6 +332,7 @@ class NemotronPackedReadModelState(EncoderOnlyModelState):
             input_batch.query_start_loc_np[: input_batch.num_reqs + 1].tolist(),
             [None if layout is None else layout[0] for layout in layouts],
             self.device,
+            share_state=self.share_state,
         )
         for metadata in attn_metadata.values():
             metadata.packed = packed
