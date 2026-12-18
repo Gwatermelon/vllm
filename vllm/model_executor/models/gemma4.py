@@ -1060,9 +1060,13 @@ class Gemma4SelfDecoderLayers(nn.Module):
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
         per_layer_inputs: torch.Tensor | None = None,
+        intermediate_tensors: IntermediateTensors | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        if inputs_embeds is not None:
+        if intermediate_tensors is not None:
+            hidden_states = intermediate_tensors["hidden_states"]
+            per_layer_inputs = intermediate_tensors.tensors.get("per_layer_inputs")
+        elif inputs_embeds is not None:
             hidden_states = inputs_embeds
             per_layer_inputs = self.project_per_layer_inputs(
                 hidden_states, per_layer_inputs
@@ -1140,8 +1144,8 @@ def _get_kv_reader(
     of it runs in the cross-decoder on the logits rows, attending through the
     returned layer. Returns None if the layer cannot be split this way.
     """
-    # The cross-decoder runs on gathered rows, which the per-token LoRA mapping
-    # and pipeline stages do not support.
+    # Keep the last producer intact for per-token LoRA mappings and PP.
+    # Only the KV-shared suffix runs on gathered rows in these cases.
     if (
         not vllm_config.cache_config.kv_sharing_fast_prefill
         or first_kv_shared_layer_idx == 0
@@ -1320,13 +1324,16 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
                 _forward_with_kv_reader, kv_reader.layer_name
             )
 
+        # Intersect both YOCO halves with this pipeline stage. Keep global
+        # layer indices when selecting per-layer embeddings.
+        split_idx = min(max(split_idx, self.start_layer), self.end_layer)
         # Layers 0..(K-1) are self-decoder layers in YOCO
         with set_model_tag("self_decoder"):
             self.self_decoder = Gemma4SelfDecoderLayers(
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.self_decoder",
-                decoder_layers=self.layers[:split_idx],
-                layer_idx_start=0,
+                decoder_layers=self.layers[self.start_layer : split_idx],
+                layer_idx_start=self.start_layer,
                 kv_only_layer=kv_only_layer,
                 embed_tokens=self.embed_tokens,
                 normalizer=self.normalizer,
@@ -1348,13 +1355,13 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
             self.cross_decoder = Gemma4CrossDecoderLayers(
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.cross_decoder",
-                decoder_layers=self.layers[split_idx:],
+                decoder_layers=self.layers[split_idx : self.end_layer],
                 layer_idx_start=split_idx,
             )
 
         self.fast_prefill_enabled = cache_config.kv_sharing_fast_prefill
 
-        if self.fast_prefill_enabled:
+        if self.fast_prefill_enabled and get_pp_group().is_last_rank:
             # Allocate static buffers for CUDAGraph
             max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             device = next(self.parameters()).device
@@ -1449,8 +1456,29 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
         per_layer_inputs: torch.Tensor | None = None,
+        intermediate_tensors: IntermediateTensors | None = None,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | IntermediateTensors:
+        batch_size = positions.size(0)
+        is_last = get_pp_group().is_last_rank
+        if is_last:
+            self.positions[:batch_size].copy_(positions)
+        self_decoder_hidden_states, per_layer_inputs, _ = self.self_decoder(
+            input_ids=input_ids,
+            positions=self.positions[:batch_size] if is_last else positions,
+            inputs_embeds=inputs_embeds,
+            per_layer_inputs=per_layer_inputs,
+            intermediate_tensors=intermediate_tensors,
+            **kwargs,
+        )
+        # Only the last stage owns the shared-KV suffix. Keep all token
+        # rows and the projected per-layer inputs until we reach it.
+        if not is_last:
+            tensors = {"hidden_states": self_decoder_hidden_states}
+            if per_layer_inputs is not None:
+                tensors["per_layer_inputs"] = per_layer_inputs
+            return IntermediateTensors(tensors)
+
         logits_indices_padded, num_logits_indices = None, None
         attn_metadata = get_forward_context().attn_metadata
 
@@ -1462,16 +1490,6 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
             if isinstance(layer_attn_metadata, KVSharingFastPrefillMetadata):
                 logits_indices_padded = layer_attn_metadata.logits_indices_padded
                 num_logits_indices = layer_attn_metadata.num_logits_indices
-
-        batch_size = positions.size(0)
-        self.positions[:batch_size].copy_(positions)
-        self_decoder_hidden_states, per_layer_inputs, _ = self.self_decoder(
-            input_ids=input_ids,
-            positions=self.positions[:batch_size],
-            inputs_embeds=inputs_embeds,
-            per_layer_inputs=per_layer_inputs,
-            **kwargs,
-        )
 
         if logits_indices_padded is None:
             logits_indices_padded = torch.arange(
@@ -1526,7 +1544,7 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         else:
             hidden_states = cross_hidden_states
 
-        return hidden_states
+        return self.norm(hidden_states)
 
     def forward(
         self,
@@ -1538,15 +1556,14 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         **kwargs,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if self.fast_prefill_enabled:
-            hidden_states = self.fast_prefill_forward(
+            return self.fast_prefill_forward(
                 input_ids,
                 positions,
                 inputs_embeds,
                 per_layer_inputs,
+                intermediate_tensors,
                 **kwargs,
             )
-            hidden_states = self.norm(hidden_states)
-            return hidden_states
 
         # Normal (non-fast-prefill) path with PP support
         if get_pp_group().is_first_rank:
