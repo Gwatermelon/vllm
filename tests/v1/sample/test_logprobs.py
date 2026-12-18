@@ -1411,6 +1411,43 @@ def test_prompt_logprobs_with_chunking_and_preemption():
         print(f"Test passed with {preemptions} preemptions")
 
 
+@pytest.mark.parametrize("active", [[], [0, 3, 9], list(range(10))])
+def test_prompt_token_id_scoring_skips_empty_rows(active):
+    """Only rows with targets reach the LM head, even across prefill chunks."""
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+    from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
+
+    device = torch.device("cpu")
+    worker = PromptLogprobsWorker(1, device, logprobs_mode="raw_logits")
+    buffers = InputBuffers(1, 5, device)
+    targets = np.full((10, 2), -1, dtype=np.int32)
+    targets[active, 1] = 1
+    targets[active[::2], 0] = 0
+    params = SamplingParams(prompt_logprob_token_ids=targets, prompt_logprob_start=2)
+    worker.add_request("req", 0, params)
+    projected = []
+
+    def project(rows):
+        projected.extend(rows[:, 0].tolist())
+        return rows
+
+    hidden = torch.arange(26, dtype=torch.float32).view(13, 2)
+    for lo, hi in [(0, 5), (5, 9), (9, 13)]:
+        batch = InputBatch.make_dummy(1, hi - lo, buffers, is_prefill=True)
+        batch.req_ids[0] = "req"
+        batch.num_computed_prefill_tokens_np[0] = lo
+        batch.prefill_len_np[0] = 13
+        result = worker.compute_prompt_token_id_logprobs(
+            project, hidden[lo:hi], batch, np.array([13])
+        )
+        if hi < 13:
+            assert not result
+
+    expected = hidden[2:-1].masked_fill(torch.from_numpy(targets) < 0, -torch.inf)
+    assert torch.equal(result["req"], expected)
+    assert projected == hidden[2:-1][active, 0].tolist()
+
+
 def test_prompt_logprob_token_ids_with_chunking_and_preemption():
     """Per-row scores stay row-aligned across chunked prefill and preemption."""
     prompts = [
