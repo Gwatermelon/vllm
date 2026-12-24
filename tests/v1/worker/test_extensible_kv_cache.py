@@ -15,6 +15,8 @@ from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheGroup,
@@ -830,6 +832,40 @@ def test_committed_views_cover_exactly_the_committed_bytes(vmm, layout):
                 assert (
                     view.untyped_storage().nbytes() == committed * spec.page_size_bytes
                 )
+    finally:
+        kv_cache.free()
+
+
+@requires_vmm_device
+@pytest.mark.parametrize("layout", [KVCacheLayout.LHBNC, KVCacheLayout.BHLNC])
+@pytest.mark.parametrize("committed", [6, 7])
+def test_block_copies_after_non_compact_extend(
+    vmm, gpu_model_runner_for_requests, layout, committed
+):
+    """A smaller committed prefix must not change the stride of a block."""
+    runner = gpu_model_runner_for_requests
+    config, spec = _make_config(layout, num_blocks=12)
+    kv_cache = ExtensibleKVCache(config, DEVICE, layout)
+    try:
+        views = allocate_kv_cache(config, DEVICE, layout, allocate=kv_cache.allocate)
+        runner.cache_config.kv_cache_layout = layout.name
+        runner.kv_cache_config = copy.copy(config)
+        runner.extensible_kv_cache = kv_cache
+        runner.kernel_block_sizes = [spec.block_size]
+        runner.kv_caches_by_layer = views
+        runner.kv_caches = list(views.values())
+        runner.device = runner.kv_caches[0].device
+        extensible_kv_cache.extend_kv_cache(runner, config, committed)
+
+        for i, view in enumerate(views.values(), start=1):
+            view[1].fill_(i)
+        step = SchedulerOutput.make_empty()
+        step.kv_cache_block_copies = [KVCacheBlockCopy(1, 2)]
+        runner.update_requests(step)
+        for i, view in enumerate(views.values(), start=1):
+            expected = torch.zeros_like(view[:committed])
+            expected[1:3].fill_(i)
+            assert torch.equal(view[:committed], expected)
     finally:
         kv_cache.free()
 

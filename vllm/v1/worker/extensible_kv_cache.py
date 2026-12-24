@@ -49,6 +49,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     KVCacheViews,
     create_kv_cache_views,
+    group_kernel_blocks,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import bind_kv_caches
@@ -603,6 +604,14 @@ def extend_kv_cache(
         )
         runner.kv_caches = [
             cache for cache in views.values() if cache.device == runner.device
+        ]
+    else:
+        # Attention keeps the capacity views. Group kernel blocks before
+        # trimming the copy views so CoW uses the original block stride.
+        runner.kv_caches = [
+            group_kernel_blocks(cache, kv_cache.capacity_blocks)[:num_blocks]
+            for cache in views.values()
+            if cache.device == runner.device
         ]
     kernel_block_sizes = runner.kv_caches_by_layer.kernel_block_sizes
     runner.kv_caches_by_layer = KVCacheViews(views, memory, kernel_block_sizes)
